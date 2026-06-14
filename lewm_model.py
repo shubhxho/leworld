@@ -120,8 +120,7 @@ class LeWMPredictor(nn.Module):
     - past tokens see [z | zeros | zeros]
 
     Output: mu [B, 192] + log_sigma [B, 192]
-    z_next sampled from N(mu, exp(log_sigma)) during training,
-    mu + small_noise during eval.
+    z_next sampled from a calibrated diagonal Gaussian around mu.
     """
 
     def __init__(
@@ -188,7 +187,7 @@ class LeWMPredictor(nn.Module):
         out   = preds[:, -1]         # [B, pred_dim]  last timestep
 
         mu        = F.normalize(self.mu_head(out), dim=-1)
-        log_sigma = self.sigma_head(out).clamp(-4, 1)
+        log_sigma = self.sigma_head(out).clamp(-5.0, 0.5)
 
         return mu, log_sigma
 
@@ -198,15 +197,17 @@ class LeWMPredictor(nn.Module):
         action_emb: torch.Tensor,
         state_emb: torch.Tensor,
         deterministic: bool = False,
+        temperature: float = 1.0,
     ) -> torch.Tensor:
         """
         Sample z_next from the predicted distribution.
-        deterministic=True → return mu only (for eval/planning).
+        deterministic=True -> return mu only (for eval/planning).
         """
         mu, log_sigma = self.forward(z_history, action_emb, state_emb)
         if deterministic:
             return mu
-        noise = torch.randn_like(mu) * self.noise_scale
+        sigma = log_sigma.exp().clamp(0.01, 0.35)
+        noise = torch.randn_like(mu) * sigma * self.noise_scale * temperature
         z_next = mu + noise
         return F.normalize(z_next, dim=-1)
 
@@ -215,28 +216,80 @@ class LeWMPredictor(nn.Module):
 # Decoder: z → pixels
 # ──────────────────────────────────────────────
 
+class FiLMResidualUpsampleBlock(nn.Module):
+    """Upsample + residual conv block with latent FiLM modulation."""
+
+    def __init__(self, in_ch: int, out_ch: int, z_dim: int):
+        super().__init__()
+        groups = min(8, out_ch)
+        self.proj = nn.Conv2d(in_ch, out_ch, 1)
+        self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+        self.conv1 = nn.Conv2d(in_ch, out_ch, 3, 1, 1)
+        self.norm1 = nn.GroupNorm(groups, out_ch)
+        self.conv2 = nn.Conv2d(out_ch, out_ch, 3, 1, 1)
+        self.norm2 = nn.GroupNorm(groups, out_ch)
+        self.film = nn.Sequential(
+            nn.LayerNorm(z_dim),
+            nn.Linear(z_dim, out_ch * 2),
+        )
+        self.gate = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(out_ch, max(8, out_ch // 8), 1),
+            nn.SiLU(),
+            nn.Conv2d(max(8, out_ch // 8), out_ch, 1),
+            nn.Sigmoid(),
+        )
+        self.act = nn.SiLU()
+
+    def forward(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        x_up = self.up(x)
+        skip = self.proj(x_up)
+        h = self.act(self.norm1(self.conv1(x_up)))
+        h = self.norm2(self.conv2(h))
+        gamma, beta = self.film(z).chunk(2, dim=-1)
+        h = h * (1 + gamma[:, :, None, None] * 0.1) + beta[:, :, None, None] * 0.1
+        h = h * (0.8 + 0.4 * self.gate(h))
+        return self.act(h + skip)
+
+
 class VideoDecoder(nn.Module):
-    """CNN: z (192) → frame (3, 64, 64). Post-hoc visualization."""
+    """Residual CNN: z (192) -> frame (3, 64, 64). Post-hoc visualization."""
 
     def __init__(self, z_dim: int = Z_DIM, out_h: int = 64, out_w: int = 64):
         super().__init__()
+        self.out_h = out_h
+        self.out_w = out_w
         self.fc = nn.Sequential(
-            nn.Linear(z_dim, 512), nn.SiLU(),
-            nn.Linear(512, 256 * 4 * 4), nn.SiLU(),
+            nn.LayerNorm(z_dim),
+            nn.Linear(z_dim, 768),
+            nn.SiLU(),
+            nn.Linear(768, 256 * 4 * 4),
+            nn.SiLU(),
         )
-        self.up = nn.Sequential(
-            nn.ConvTranspose2d(256, 128, 4, 2, 1), nn.BatchNorm2d(128), nn.SiLU(),
-            nn.ConvTranspose2d(128, 64,  4, 2, 1), nn.BatchNorm2d(64),  nn.SiLU(),
-            nn.ConvTranspose2d(64,  32,  4, 2, 1), nn.BatchNorm2d(32),  nn.SiLU(),
-            nn.ConvTranspose2d(32,  16,  4, 2, 1), nn.BatchNorm2d(16),  nn.SiLU(),
-            nn.Conv2d(16, 3, 3, 1, 1),
+        self.blocks = nn.ModuleList([
+            FiLMResidualUpsampleBlock(256, 192, z_dim),
+            FiLMResidualUpsampleBlock(192, 128, z_dim),
+            FiLMResidualUpsampleBlock(128, 64, z_dim),
+            FiLMResidualUpsampleBlock(64, 32, z_dim),
+        ])
+        self.to_rgb = nn.Sequential(
+            nn.Conv2d(32, 24, 3, 1, 1),
+            nn.SiLU(),
+            nn.Conv2d(24, 24, 3, 1, 1),
+            nn.SiLU(),
+            nn.Conv2d(24, 3, 3, 1, 1),
             nn.Sigmoid(),
         )
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """[B, z_dim] → [B, 3, 64, 64]"""
+        """[B, z_dim] -> [B, 3, 64, 64]"""
         x = self.fc(z).view(-1, 256, 4, 4)
-        return self.up(x)
+        for block in self.blocks:
+            x = block(x, z)
+        frame = self.to_rgb(x)
+        if frame.shape[-2:] != (self.out_h, self.out_w):
+            frame = F.interpolate(frame, size=(self.out_h, self.out_w), mode="bilinear", align_corners=False)
+        return frame
 
     @torch.no_grad()
     def decode_to_pil(self, z: torch.Tensor):
@@ -296,6 +349,7 @@ class LeWM(nn.Module):
         action_name: str,
         world_state=None,        # WorldState | None
         deterministic: bool = True,
+        temperature: float = 1.0,
     ) -> torch.Tensor:
         """
         Predict z_{t+1} from current z, action, and (optionally) world state.
@@ -325,7 +379,13 @@ class LeWM(nn.Module):
             a_emb  = self.action_enc(a_vec.unsqueeze(0))   # [1, 32]
             s_emb  = self.state_enc(s_vec.unsqueeze(0))    # [1, 16]
             z_hist = torch.stack(history).unsqueeze(0)     # [1, T, 192]
-            z_next = self.predictor.sample(z_hist, a_emb, s_emb, deterministic=deterministic)
+            z_next = self.predictor.sample(
+                z_hist,
+                a_emb,
+                s_emb,
+                deterministic=deterministic,
+                temperature=temperature,
+            )
             z_next = z_next.squeeze(0)                     # [192]
         return z_next
 
@@ -414,8 +474,8 @@ class LeWM(nn.Module):
         z_hist = torch.stack(history).unsqueeze(0)
 
         _, log_sigma = self.predictor(z_hist, a_emb, s_emb)
-        # Mean absolute log_sigma across dims → uncertainty score
-        return float(log_sigma.abs().mean())
+        sigma = log_sigma.exp().clamp(0.01, 0.35)
+        return float(sigma.mean())
 
     # ── Decoding ──────────────────────────────
 
@@ -446,7 +506,10 @@ class LeWM(nn.Module):
             self.action_enc.load_state_dict(ckpt["action_enc"])
         self.predictor.load_state_dict(ckpt["predictor"])
         if "decoder" in ckpt:
-            self.decoder.load_state_dict(ckpt["decoder"])
+            try:
+                self.decoder.load_state_dict(ckpt["decoder"])
+            except RuntimeError as exc:
+                print(f"Decoder weights skipped ({exc.__class__.__name__}); retrain decoder for best visuals")
         print(f"LeWM loaded ← {path}")
 
     def reset_history(self) -> None:

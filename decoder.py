@@ -8,14 +8,15 @@ Three modes:
                       (high confidence → neural, novel state → retrieval)
 """
 from __future__ import annotations
+import os
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageFilter
 
 from frame_index import FrameIndex
 from lewm_model import Z_DIM
 
-CONFIDENCE_THRESHOLD = 0.70   # similarity above this → use neural decoder
+CONFIDENCE_THRESHOLD = 0.66   # similarity above this -> use neural decoder
 
 
 # ──────────────────────────────────────────────
@@ -31,10 +32,10 @@ class SmoothNNDecoder:
     def __init__(
         self,
         frame_index: FrameIndex,
-        k: int = 5,
-        temperature: float = 0.08,
+        k: int = 7,
+        temperature: float = 0.06,
         output_size: tuple[int, int] = (640, 480),
-        momentum: float = 0.25,
+        momentum: float = 0.18,
     ):
         self.index = frame_index
         self.k = k
@@ -62,7 +63,7 @@ class SmoothNNDecoder:
             blended = (blended * (1 - self.momentum) +
                        self._prev * self.momentum).astype(np.uint8)
         self._prev = blended
-        return Image.fromarray(blended)
+        return _polish_frame(Image.fromarray(blended))
 
     def similarity(self, z: torch.Tensor) -> float:
         return self.index.similarity(z)
@@ -76,7 +77,7 @@ class SmoothNNDecoder:
 # ──────────────────────────────────────────────
 
 class NeuralDecoder:
-    """CNN VideoDecoder with SmoothNN fallback."""
+    """Residual neural VideoDecoder with SmoothNN fallback."""
 
     CKPT = "data/decoder.pt"
 
@@ -89,23 +90,26 @@ class NeuralDecoder:
         self.vdec = VideoDecoder(z_dim=Z_DIM)
         self.output_size = output_size
         self._trained = False
-        self._fallback = SmoothNNDecoder(frame_index)
+        self._fallback = SmoothNNDecoder(frame_index, output_size=output_size)
+        self.device = _select_torch_device()
 
-        import os
         if os.path.exists(self.CKPT):
             ckpt = torch.load(self.CKPT, map_location="cpu", weights_only=True)
-            self.vdec.load_state_dict(ckpt)
-            self.vdec.eval()
-            self._trained = True
-            print(f"NeuralDecoder: loaded {self.CKPT}")
+            self._trained = self._load_checkpoint(ckpt)
+            if self._trained:
+                self.vdec.to(self.device).eval()
+                print(f"NeuralDecoder: loaded {self.CKPT}")
+                print(f"NeuralDecoder: inference device {self.device}")
+            else:
+                print("NeuralDecoder: checkpoint architecture mismatch, using SmoothNN fallback")
         else:
             print("NeuralDecoder: no checkpoint, using SmoothNN fallback")
 
     def decode(self, z: torch.Tensor) -> Image.Image:
         if not self._trained:
             return self._fallback.decode(z)
-        frame = self.vdec.decode_to_pil(z)
-        return frame.resize(self.output_size, Image.BILINEAR)
+        frame = self.vdec.decode_to_pil(z.to(self.device))
+        return _polish_frame(frame.resize(self.output_size, Image.BICUBIC))
 
     def similarity(self, z: torch.Tensor) -> float:
         return self._fallback.similarity(z)
@@ -113,6 +117,67 @@ class NeuralDecoder:
     @property
     def is_neural(self) -> bool:
         return self._trained
+
+    def _load_checkpoint(self, ckpt: dict[str, torch.Tensor]) -> bool:
+        try:
+            self.vdec.load_state_dict(ckpt)
+            return True
+        except RuntimeError:
+            legacy = LegacyVideoDecoder(z_dim=Z_DIM)
+            try:
+                legacy.load_state_dict(ckpt)
+                self.vdec = legacy
+                print("NeuralDecoder: loaded legacy transposed-conv checkpoint")
+                return True
+            except RuntimeError:
+                pass
+            compatible = {
+                k: v
+                for k, v in ckpt.items()
+                if k in self.vdec.state_dict() and self.vdec.state_dict()[k].shape == v.shape
+            }
+            if not compatible:
+                return False
+            missing, unexpected = self.vdec.load_state_dict(compatible, strict=False)
+            loaded = len(compatible)
+            total = len(self.vdec.state_dict())
+            print(
+                "NeuralDecoder: partially loaded "
+                f"{loaded}/{total} tensors; retrain for best quality "
+                f"({len(missing)} missing, {len(unexpected)} unexpected)"
+            )
+            return loaded >= max(4, total // 3)
+
+
+class LegacyVideoDecoder(torch.nn.Module):
+    """Previous decoder architecture, kept so old decoder.pt files still run."""
+
+    def __init__(self, z_dim: int = Z_DIM):
+        super().__init__()
+        self.fc = torch.nn.Sequential(
+            torch.nn.Linear(z_dim, 512), torch.nn.SiLU(),
+            torch.nn.Linear(512, 256 * 4 * 4), torch.nn.SiLU(),
+        )
+        self.up = torch.nn.Sequential(
+            torch.nn.ConvTranspose2d(256, 128, 4, 2, 1), torch.nn.BatchNorm2d(128), torch.nn.SiLU(),
+            torch.nn.ConvTranspose2d(128, 64, 4, 2, 1), torch.nn.BatchNorm2d(64), torch.nn.SiLU(),
+            torch.nn.ConvTranspose2d(64, 32, 4, 2, 1), torch.nn.BatchNorm2d(32), torch.nn.SiLU(),
+            torch.nn.ConvTranspose2d(32, 16, 4, 2, 1), torch.nn.BatchNorm2d(16), torch.nn.SiLU(),
+            torch.nn.Conv2d(16, 3, 3, 1, 1),
+            torch.nn.Sigmoid(),
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        x = self.fc(z).view(-1, 256, 4, 4)
+        return self.up(x)
+
+    @torch.no_grad()
+    def decode_to_pil(self, z: torch.Tensor):
+        self.eval()
+        if z.dim() == 1:
+            z = z.unsqueeze(0)
+        frame = self(z)[0].permute(1, 2, 0).cpu().numpy()
+        return Image.fromarray((frame * 255).astype("uint8")).resize((640, 480), Image.BILINEAR)
 
 
 # ──────────────────────────────────────────────
@@ -137,7 +202,7 @@ class AdaptiveDecoder:
         threshold: float = CONFIDENCE_THRESHOLD,
         output_size: tuple[int, int] = (640, 480),
     ):
-        self.smooth  = SmoothNNDecoder(frame_index, k=5, output_size=output_size)
+        self.smooth  = SmoothNNDecoder(frame_index, k=7, output_size=output_size)
         self.neural  = NeuralDecoder(frame_index, output_size=output_size)
         self.threshold = threshold
         self._last_mode: str = "smooth"   # "neural" or "smooth"
@@ -175,3 +240,34 @@ def _softmax(x: np.ndarray) -> np.ndarray:
     x = x - x.max()
     e = np.exp(x)
     return e / e.sum()
+
+
+def _polish_frame(frame: Image.Image) -> Image.Image:
+    """Small display-only pass for a less muddy demo image."""
+    frame = frame.convert("RGB")
+    frame = frame.filter(ImageFilter.UnsharpMask(radius=1.1, percent=80, threshold=3))
+    frame = ImageEnhance.Contrast(frame).enhance(1.04)
+    return ImageEnhance.Color(frame).enhance(1.03)
+
+
+def _select_torch_device() -> torch.device:
+    requested = os.environ.get("LEWORLD_TORCH_DEVICE") or os.environ.get("LEWORLD_ACCELERATOR")
+    candidates = [requested] if requested else ["cuda", "mps", "vulkan", "cpu"]
+    for name in candidates:
+        if not name:
+            continue
+        try:
+            if name == "cuda" and not torch.cuda.is_available():
+                continue
+            if name == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+                continue
+            if name == "vulkan":
+                backend = getattr(torch.backends, "vulkan", None)
+                if backend is None or not backend.is_available():
+                    continue
+            device = torch.device(name)
+            torch.empty(1, device=device)
+            return device
+        except Exception:
+            continue
+    return torch.device("cpu")

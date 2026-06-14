@@ -6,7 +6,7 @@ New losses vs Phase 2:
   2. Rollout loss       sum_{k=1}^{3} 0.7^k * MSE(z_pred_k, z_k)       multi-step consistency
   3. Contrastive loss   push apart z_next from different actions         causal separation
   4. SIGReg             anti-collapse variance penalty
-  5. Decoder loss       MSE(decode(z), frame_64)                        post-hoc visualization
+  5. Decoder loss       MSE + L1 + edge consistency                     post-hoc visualization
 
 Run:
     python pipeline/generate_trajectories.py
@@ -337,7 +337,8 @@ def train_decoder(
             b = idx[i:i+BATCH_SIZE]
             if len(b) < 2: continue
             pred = model.decoder(z_all[b].to(device))
-            loss = F.mse_loss(pred, frames_64[b].to(device))
+            target = frames_64[b].to(device)
+            loss = decoder_reconstruction_loss(pred, target)
             opt.zero_grad(); loss.backward()
             torch.nn.utils.clip_grad_norm_(model.decoder.parameters(), 1.0)
             opt.step()
@@ -347,6 +348,21 @@ def train_decoder(
             print(f"  Epoch {epoch:3d}/{epochs}  loss={total/max(nb,1):.5f}")
 
     print("Decoder done.")
+
+
+def decoder_reconstruction_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    mse = F.mse_loss(pred, target)
+    l1 = F.l1_loss(pred, target)
+    edge = F.l1_loss(_image_edges(pred), _image_edges(target))
+    return mse + 0.25 * l1 + 0.12 * edge
+
+
+def _image_edges(x: torch.Tensor) -> torch.Tensor:
+    dx = x[..., :, 1:] - x[..., :, :-1]
+    dy = x[..., 1:, :] - x[..., :-1, :]
+    dx = F.pad(dx, (0, 1, 0, 0))
+    dy = F.pad(dy, (0, 0, 0, 1))
+    return torch.cat([dx, dy], dim=1)
 
 
 # ──────────────────────────────────────────────

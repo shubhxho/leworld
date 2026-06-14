@@ -12,6 +12,15 @@ uv pip install pygame torch torchvision faiss-cpu numpy Pillow
 python main.py          # auto-generates synthetic frames + builds index on first run
 ```
 
+Useful runtime knobs:
+
+```bash
+python main.py --phase 3 --temperature 0.8
+LEWORLD_TORCH_DEVICE=cuda python main.py
+LEWORLD_TORCH_DEVICE=mps python main.py
+LEWORLD_TORCH_DEVICE=vulkan python main.py  # only if your PyTorch build exposes Vulkan
+```
+
 ## Controls
 
 | Key | Action |

@@ -30,7 +30,7 @@ from pathlib import Path
 import pygame
 import torch
 
-from actions import KEYBOARD_MAP, poll_keyboard, ACTIONS
+from actions import KEYBOARD_MAP, poll_keyboard
 from frame_index import FrameIndex
 from renderer import Renderer
 from world import WorldState
@@ -44,7 +44,7 @@ TRAJ_DIR    = Path("data/trajs")
 # Actions shown in branch preview panel
 BRANCH_ACTIONS = ["move_left", "move_right", "grab", "cut", "drop"]
 # Actions shown in per-action uncertainty bars
-FORECAST_ACTIONS = list(ACTIONS.keys())
+FORECAST_ACTIONS = BRANCH_ACTIONS
 
 
 # ──────────────────────────────────────────────
@@ -109,6 +109,7 @@ def setup_phase2(frames_dir: Path, smooth_nn: bool = False):
 
     def render_fn(z):
         return dec.decode(z)
+    render_fn.decoder = dec  # type: ignore[attr-defined]
 
     return z0, step_fn, render_fn, model, index
 
@@ -117,7 +118,7 @@ def setup_phase2(frames_dir: Path, smooth_nn: bool = False):
 # Phase 3  ← the real world model
 # ──────────────────────────────────────────────
 
-def setup_phase3(frames_dir: Path):
+def setup_phase3(frames_dir: Path, temperature: float = 1.0):
     from lewm_model import LeWM, Z_DIM
     from decoder import AdaptiveDecoder
 
@@ -138,12 +139,19 @@ def setup_phase3(frames_dir: Path):
     z0 = model.encode(Image.open(index.frame_paths[0]).convert("RGB"))
 
     def step_fn(z, action, world=None):
-        z_next = model.step(z, action, world_state=world, deterministic=False)
+        z_next = model.step(
+            z,
+            action,
+            world_state=world,
+            deterministic=False,
+            temperature=temperature,
+        )
         unc    = model.uncertainty(z, action, world_state=world)
         return z_next, unc
 
     def render_fn(z):
         return dec.decode(z)
+    render_fn.decoder = dec  # type: ignore[attr-defined]
 
     return z0, step_fn, render_fn, model, index
 
@@ -225,6 +233,7 @@ def main() -> None:
     parser.add_argument("--phase",     type=int,  default=3, choices=[1, 2, 3])
     parser.add_argument("--frames",    type=Path, default=FRAMES_DIR)
     parser.add_argument("--smooth-nn", action="store_true")
+    parser.add_argument("--temperature", type=float, default=1.0)
     args = parser.parse_args()
 
     if args.phase == 1:
@@ -232,7 +241,7 @@ def main() -> None:
     elif args.phase == 2:
         z0, step_fn, render_fn, model, index = setup_phase2(args.frames, args.smooth_nn)
     else:
-        z0, step_fn, render_fn, model, index = setup_phase3(args.frames)
+        z0, step_fn, render_fn, model, index = setup_phase3(args.frames, args.temperature)
 
     world = WorldState(z_dim=z0.shape[0])
     world.z = z0
@@ -299,11 +308,11 @@ def main() -> None:
         frame = render_fn(world.z)
 
         # Decoder mode (from AdaptiveDecoder or always "smooth")
-        if args.phase == 3 and hasattr(render_fn, "__self__"):
-            decoder_mode = render_fn.__self__.last_mode  # type: ignore
-        elif args.phase == 3:
-            # render_fn is a closure; retrieve mode from the decoder via index
-            decoder_mode = "neural"
+        decoder = getattr(render_fn, "decoder", None)
+        if decoder is not None and hasattr(decoder, "last_mode"):
+            decoder_mode = decoder.last_mode
+        elif decoder is not None and hasattr(decoder, "is_neural"):
+            decoder_mode = "neural" if decoder.is_neural else "smooth"
 
         # Branch preview (background compute every N frames)
         _branch_counter += 1
