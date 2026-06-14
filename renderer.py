@@ -19,28 +19,30 @@ from PIL import Image
 from world import WorldState
 
 FRAME_W, FRAME_H = 640, 480
-SIDEBAR_W        = 260
+SIDEBAR_W        = 220
 WINDOW_W         = FRAME_W + SIDEBAR_W
 WINDOW_H         = FRAME_H
 
-BG          = (246, 245, 242)
-SURFACE     = (255, 255, 255)
-SIDEBAR_BG  = (250, 249, 246)
-TEXT        = (18, 18, 18)
-DIM         = (111, 107, 101)
-FAINT       = (226, 223, 218)
-ACCENT      = (219, 81, 235)
-AGENT_COL   = (20, 20, 20)
-EVENT_COL   = (157, 88, 21)
-NEURAL_COL  = (28, 136, 86)
-SMOOTH_COL  = (92, 84, 152)
-WARN_COL    = (196, 127, 26)
-BAD_COL     = (190, 54, 54)
+BG          = (15, 15, 25)
+SURFACE     = (18, 19, 29)
+SIDEBAR_BG  = (20, 22, 38)
+TEXT        = (218, 226, 255)
+DIM         = (104, 114, 150)
+MUTED       = (54, 61, 88)
+FAINT       = (34, 42, 68)
+INK         = (8, 9, 15)
+ACCENT      = (92, 198, 255)
+AGENT_COL   = (255, 235, 92)
+EVENT_COL   = (255, 174, 72)
+NEURAL_COL  = (84, 225, 142)
+SMOOTH_COL  = (181, 142, 255)
+WARN_COL    = (255, 202, 72)
+BAD_COL     = (235, 72, 84)
 
 OBJECT_COLORS: dict[str, tuple[int, int, int]] = {
-    "apple":         (203, 54,  54),
-    "knife":         (96, 96, 112),
-    "cutting_board": (164, 125, 75),
+    "apple":         (220, 64, 64),
+    "knife":         (190, 196, 220),
+    "cutting_board": (176, 136, 74),
 }
 
 PREVIEW_W, PREVIEW_H = 96, 58     # branch thumbnail size
@@ -50,13 +52,14 @@ class Renderer:
     def __init__(self):
         pygame.init()
         self.screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
-        pygame.display.set_caption("LeWorldModel - Interactive Demo")
-        self.font_sm = pygame.font.SysFont("arial", 12)
-        self.font_md = pygame.font.SysFont("arial", 14)
-        self.font_bold = pygame.font.SysFont("arial", 14, bold=True)
-        self.font_lg = pygame.font.SysFont("arial", 17, bold=True)
+        pygame.display.set_caption("LeWorldModel — Interactive Demo")
+        self.font_sm = pygame.font.SysFont("monospace", 12)
+        self.font_md = pygame.font.SysFont("monospace", 14, bold=True)
+        self.font_bold = self.font_md
+        self.font_lg = pygame.font.SysFont("monospace", 16, bold=True)
         self.show_branches = False    # toggled by Tab key
-        self._agent_trail: list[tuple[int, int]] = []
+        self._text_cache: dict[tuple[str, tuple[int, int, int], int], pygame.Surface] = {}
+        self._thumb_cache: dict[tuple[int, int, int], pygame.Surface] = {}
 
     # ------------------------------------------------------------------
     # Main draw call
@@ -75,16 +78,19 @@ class Renderer:
         self.screen.fill(BG)
 
         # Main frame
-        pygame.draw.rect(self.screen, SURFACE, (8, 8, FRAME_W - 16, FRAME_H - 16), border_radius=8)
+        pygame.draw.rect(self.screen, SURFACE, (0, 0, FRAME_W, FRAME_H))
         surf = _pil_to_surf(frame, (FRAME_W, FRAME_H))
         self.screen.blit(surf, (0, 0))
-        self._draw_frame_chrome(world, uncertainty, decoder_mode)
 
-        # ── Uncertainty border ─────────────────────────────────────────
+        # ── Uncertainty rail ───────────────────────────────────────────
         u = min(1.0, max(0.0, uncertainty * 8))
-        bcolor = _lerp3((46, 160, 100), WARN_COL, BAD_COL, u)
-        bw = 2 + int(u * 4)
-        pygame.draw.rect(self.screen, bcolor, (0, 0, FRAME_W, FRAME_H), bw)
+        bcolor = _lerp3((50, 190, 70), WARN_COL, BAD_COL, u)
+        rail = 2 + int(u * 3)
+        pygame.draw.rect(self.screen, bcolor, (0, 0, FRAME_W, rail))
+        pygame.draw.rect(self.screen, bcolor, (0, 0, rail, FRAME_H))
+
+        ax = int(world.agent_pos[0] * FRAME_W)
+        ay = int(world.agent_pos[1] * FRAME_H)
 
         # ── Objects ───────────────────────────────────────────────────
         for name, obj in world.objects.items():
@@ -92,42 +98,28 @@ class Renderer:
             oy = int(obj.pos[1] * FRAME_H)
             col = OBJECT_COLORS.get(name, (200, 200, 200))
             if obj.held:
-                col = tuple(min(255, c + 70) for c in col)
+                col = tuple(min(255, c + 48) for c in col)
 
-            r = 10
-            pygame.draw.circle(self.screen, (255, 255, 255), (ox, oy), r + 2)
-            pygame.draw.circle(self.screen, col, (ox, oy), r)
-            pygame.draw.circle(self.screen, TEXT, (ox, oy), r, 1)
+            r = 9
+            dx = world.agent_pos[0] - obj.pos[0]
+            dy = world.agent_pos[1] - obj.pos[1]
+            near = not obj.held and (dx * dx + dy * dy) ** 0.5 < world.GRAB_RADIUS
+            if near:
+                pygame.draw.circle(self.screen, _mix(ACCENT, col, 0.28), (ox, oy), 16, 1)
+            self._draw_object_marker(name, ox, oy, col, held=obj.held, cut=obj.cut)
             if obj.cut:
                 pygame.draw.line(self.screen, BAD_COL,
                                  (ox - r, oy), (ox + r, oy), 2)
 
-            tag = f"{name}{' cut' if obj.cut else ''}"
-            lbl = self.font_sm.render(tag, True, col)
-            bg = pygame.Rect(ox + r + 5, oy - 10, lbl.get_width() + 8, lbl.get_height() + 4)
-            pygame.draw.rect(self.screen, (255, 255, 255), bg, border_radius=4)
-            self.screen.blit(lbl, (bg.x + 4, bg.y + 2))
+            if obj.held or obj.cut:
+                tag = "*" if obj.cut else name[:1]
+                lbl = self._text(tag, TEXT, self.font_sm)
+                self.screen.blit(lbl, (ox + r + 4, oy - 8))
 
         # ── Agent cursor ──────────────────────────────────────────────
-        ax = int(world.agent_pos[0] * FRAME_W)
-        ay = int(world.agent_pos[1] * FRAME_H)
-        self._agent_trail.append((ax, ay))
-        self._agent_trail = self._agent_trail[-14:]
-        for i, (tx, ty) in enumerate(self._agent_trail[:-1]):
-            alpha = (i + 1) / max(1, len(self._agent_trail))
-            rr = max(2, int(7 * alpha))
-            col = _mix(AGENT_COL, (255, 255, 255), 0.72 - alpha * 0.3)
-            pygame.draw.circle(self.screen, col, (tx, ty), rr)
-        pygame.draw.circle(self.screen, (255, 255, 255), (ax, ay), 11)
-        pygame.draw.circle(self.screen, AGENT_COL, (ax, ay), 7, 2)
-        for ddx, ddy in [(-14, 0), (14, 0), (0, -14), (0, 14)]:
-            pygame.draw.line(self.screen, AGENT_COL,
-                             (ax + ddx // 2, ay + ddy // 2),
-                             (ax + ddx, ay + ddy), 1)
-
-        # Decoder mode badge
-        mode_col = NEURAL_COL if decoder_mode == "neural" else SMOOTH_COL
-        self._pill(10, 10, f"{decoder_mode} decoder", mode_col)
+        pygame.draw.circle(self.screen, (18, 20, 30), (ax, ay), 7)
+        pygame.draw.circle(self.screen, AGENT_COL, (ax, ay), 5, 1)
+        pygame.draw.circle(self.screen, AGENT_COL, (ax, ay), 1)
 
         # ── Sidebar ───────────────────────────────────────────────────
         self._draw_sidebar(world, uncertainty, fps, decoder_mode,
@@ -135,18 +127,63 @@ class Renderer:
 
         pygame.display.flip()
 
-    def _draw_frame_chrome(self, world: WorldState, uncertainty: float, decoder_mode: str) -> None:
-        pygame.draw.rect(self.screen, (255, 255, 255), (12, 438, FRAME_W - 24, 30), border_radius=7)
-        pygame.draw.rect(self.screen, FAINT, (12, 438, FRAME_W - 24, 30), 1, border_radius=7)
-        action = world.last_action.replace("_", " ")
-        event = world.last_event or world.scene_description()
-        mode_col = NEURAL_COL if decoder_mode == "neural" else SMOOTH_COL
-        left = self.font_bold.render(action, True, TEXT)
-        mid = self.font_sm.render(event[:72], True, DIM)
-        right = self.font_sm.render(f"u={uncertainty:.3f}", True, mode_col)
-        self.screen.blit(left, (24, 446))
-        self.screen.blit(mid, (104, 447))
-        self.screen.blit(right, (FRAME_W - 24 - right.get_width(), 447))
+    def _draw_object_marker(
+        self,
+        name: str,
+        x: int,
+        y: int,
+        col: tuple[int, int, int],
+        held: bool = False,
+        cut: bool = False,
+    ) -> None:
+        outline = (245, 248, 255) if held else (210, 218, 246)
+        shadow = (7, 8, 14)
+        if name == "knife":
+            points = [(x, y - 11), (x + 11, y), (x, y + 11), (x - 11, y)]
+            pygame.draw.polygon(self.screen, shadow, [(px + 1, py + 1) for px, py in points])
+            pygame.draw.polygon(self.screen, col, points)
+            pygame.draw.polygon(self.screen, outline, points, 1)
+            pygame.draw.line(self.screen, outline, (x - 5, y + 5), (x + 5, y - 5), 1)
+        elif name == "cutting_board":
+            rect = pygame.Rect(x - 11, y - 8, 22, 16)
+            pygame.draw.rect(self.screen, shadow, rect.move(1, 1), border_radius=3)
+            pygame.draw.rect(self.screen, col, rect, border_radius=3)
+            pygame.draw.rect(self.screen, outline, rect, 1, border_radius=3)
+            pygame.draw.line(self.screen, _mix(col, outline, 0.45), (x - 7, y), (x + 7, y), 1)
+        else:
+            pygame.draw.circle(self.screen, shadow, (x + 1, y + 1), 11)
+            pygame.draw.circle(self.screen, col, (x, y), 10)
+            pygame.draw.circle(self.screen, outline, (x, y), 10, 1)
+            pygame.draw.circle(self.screen, _mix(col, outline, 0.55), (x - 3, y - 3), 2)
+        if cut:
+            pygame.draw.line(self.screen, BAD_COL, (x - 11, y), (x + 11, y), 2)
+
+    def _draw_object_mini_list(self, x: int, y: int, world: WorldState) -> None:
+        labels = {
+            "apple": "apple",
+            "knife": "knife",
+            "cutting_board": "board",
+        }
+        for i, name in enumerate(WorldState.OBJ_NAMES):
+            obj = world.objects.get(name)
+            if obj is None:
+                continue
+            yy = y + i * 15
+            base = OBJECT_COLORS.get(name, DIM)
+            col = tuple(min(255, c + 42) for c in base) if (obj.held or obj.cut) else base
+            self._draw_mini_marker(name, x + 5, yy + 6, col)
+            status = "held" if obj.held else "cut" if obj.cut else "free"
+            text = f"{labels.get(name, name)} / {status}"
+            self.screen.blit(self._text(text, TEXT if (obj.held or obj.cut) else DIM, self.font_sm), (x + 18, yy))
+
+    def _draw_mini_marker(self, name: str, x: int, y: int, col: tuple[int, int, int]) -> None:
+        if name == "knife":
+            points = [(x, y - 5), (x + 5, y), (x, y + 5), (x - 5, y)]
+            pygame.draw.polygon(self.screen, col, points)
+        elif name == "cutting_board":
+            pygame.draw.rect(self.screen, col, (x - 5, y - 3, 10, 6), border_radius=2)
+        else:
+            pygame.draw.circle(self.screen, col, (x, y), 5)
 
     # ------------------------------------------------------------------
     # Sidebar
@@ -163,94 +200,70 @@ class Renderer:
     ) -> None:
         sx = FRAME_W
         pygame.draw.rect(self.screen, SIDEBAR_BG, (sx, 0, SIDEBAR_W, WINDOW_H))
-        pygame.draw.line(self.screen, FAINT, (sx, 0), (sx, WINDOW_H), 1)
+        pygame.draw.line(self.screen, (40, 50, 80), (sx, 0), (sx, WINDOW_H), 1)
 
-        y = 14
-        W2 = SIDEBAR_W - 28
+        y = 8
+        W2 = SIDEBAR_W - 12
 
         def row(txt: str, col=TEXT, font=None, gap: int = 4) -> None:
             nonlocal y
             f = font or self.font_sm
-            s = f.render(txt, True, col)
-            self.screen.blit(s, (sx + 14, y))
+            s = self._text(txt, col, f)
+            self.screen.blit(s, (sx + 6, y))
             y += s.get_height() + gap
 
-        def sep(gap: int = 8) -> None:
+        def sep(gap: int = 5) -> None:
             nonlocal y
             y += gap
             pygame.draw.line(self.screen, FAINT,
-                             (sx + 14, y), (sx + 14 + W2, y), 1)
+                             (sx + 4, y), (sx + W2, y), 1)
             y += gap
 
         def bar(label: str, val: float, col=(90, 195, 255)) -> None:
             nonlocal y
-            lbl = self.font_sm.render(label, True, DIM)
-            self.screen.blit(lbl, (sx + 14, y))
-            bx = sx + 102
-            by = y + 4
-            bw = W2 - 88
-            bh = 5
-            pygame.draw.rect(self.screen, (232, 229, 224), (bx, by, bw, bh), border_radius=3)
+            lbl = self._text(label, DIM, self.font_sm)
+            self.screen.blit(lbl, (sx + 6, y))
+            bx = sx + 6 + lbl.get_width() + 4
+            by = y + 1
+            bw = W2 - lbl.get_width() - 10
+            bh = 7
+            pygame.draw.rect(self.screen, (35, 40, 60), (bx, by, bw, bh))
             fill = max(1, int(bw * min(1.0, max(0.0, val))))
-            pygame.draw.rect(self.screen, col, (bx, by, fill, bh), border_radius=3)
-            y += lbl.get_height() + 5
+            pygame.draw.rect(self.screen, col, (bx, by, fill, bh))
+            y += 12
 
         def kv(label: str, value: str, col=TEXT) -> None:
             nonlocal y
-            l = self.font_sm.render(label, True, DIM)
-            v = self.font_bold.render(value, True, col)
-            self.screen.blit(l, (sx + 14, y))
-            self.screen.blit(v, (sx + 14 + W2 - v.get_width(), y))
+            l = self._text(label, DIM, self.font_sm)
+            v = self._text(value, col, self.font_bold)
+            self.screen.blit(l, (sx + 6, y))
+            self.screen.blit(v, (sx + 6 + W2 - v.get_width(), y))
             y += max(l.get_height(), v.get_height()) + 5
 
-        # Header
-        row("LeWorldModel", TEXT, self.font_lg, gap=2)
-        row("Run, inspect, forecast.", DIM)
-        y += 4
-        self._pill(sx + 14, y, f"Phase 3  /  {fps:.0f} fps", ACCENT)
-        y += 26
-        sep()
-
-        # Status
-        kv("Step", str(world.step))
-        kv("Action", world.last_action.replace("_", " "), ACCENT)
-
-        # Uncertainty
-        u_col = _lerp3_col(NEURAL_COL, WARN_COL, BAD_COL, min(1.0, uncertainty * 8))
-        bar("Uncertainty", uncertainty, u_col)
-
-        # Decoder mode
         mode_col = NEURAL_COL if decoder_mode == "neural" else SMOOTH_COL
-        kv("Decoder", decoder_mode, mode_col)
+
+        row("LeWorldModel", ACCENT, self.font_md, gap=1)
+        row(f"{decoder_mode}  {fps:.0f} fps  step {world.step}", mode_col, gap=7)
+
+        kv("action", world.last_action.replace("_", " "), ACCENT)
+        kv("holding", world.held_object or "-", TEXT if world.held_object else DIM)
+        u_col = _lerp3_col((60, 200, 80), WARN_COL, BAD_COL, min(1.0, uncertainty * 8))
+        bar("u", uncertainty, u_col)
 
         sep()
 
         if not self.show_branches:
-            # Hold + event
-            row("Reproduce", TEXT, self.font_bold)
-            kv("Holding", world.held_object or "nothing",
-               ACCENT if world.held_object else DIM)
-
             if world.last_event:
                 ok = world.last_action_succeeded
-                row(world.last_event, NEURAL_COL if ok else BAD_COL)
+                row(world.last_event, NEURAL_COL if ok else BAD_COL, gap=8)
 
-            sep()
-
-            # Objects
-            row("Diagnose", TEXT, self.font_bold)
-            for name, obj in world.objects.items():
-                tags = []
-                if obj.held: tags.append("held")
-                if obj.cut:  tags.append("CUT")
-                kv(name.replace("_", " "), ", ".join(tags) or "free",
-                   ACCENT if (obj.held or obj.cut) else DIM)
-
+            self._draw_object_mini_list(sx + 6, y, world)
+            y += 48
             sep()
 
         # Branch preview thumbnails
         if self.show_branches and branch_frames:
-            row("Fix preview", TEXT, self.font_bold)
+            row("futures", ACCENT, self.font_md)
             y += 3
             col_n = 2
             item_w = (W2 + 8) // col_n
@@ -261,13 +274,12 @@ class Renderer:
                 px = sx + 14 + col_i * item_w
                 py = row_start_y
                 # Thumbnail
-                thumb = pil_frame.resize((PREVIEW_W, PREVIEW_H), Image.NEAREST)
-                surf  = _pil_to_surf(thumb, (PREVIEW_W, PREVIEW_H))
-                pygame.draw.rect(self.screen, SURFACE, (px - 4, py - 4, PREVIEW_W + 8, PREVIEW_H + 24), border_radius=7)
+                surf = self._thumb(pil_frame, (PREVIEW_W, PREVIEW_H))
+                pygame.draw.rect(self.screen, (18, 19, 32), (px - 3, py - 3, PREVIEW_W + 6, PREVIEW_H + 21))
                 self.screen.blit(surf, (px, py))
-                pygame.draw.rect(self.screen, FAINT, (px, py, PREVIEW_W, PREVIEW_H), 1, border_radius=4)
+                pygame.draw.rect(self.screen, DIM, (px, py, PREVIEW_W, PREVIEW_H), 1)
                 # Label below
-                lbl = self.font_sm.render(aname.replace("_", " "), True, DIM)
+                lbl = self._text(aname.replace("_", " "), ACCENT, self.font_sm)
                 self.screen.blit(lbl, (px, py + PREVIEW_H + 4))
                 col_i += 1
                 if col_i >= col_n:
@@ -276,42 +288,67 @@ class Renderer:
             y = row_start_y + PREVIEW_H + 28
             sep()
         elif not self.show_branches:
-            row("Tab shows decoded futures", DIM)
+            row("Tab: futures", DIM)
             sep()
 
         # Per-action uncertainty bars
         if action_uncertainties and not self.show_branches:
-            row("Forecast", TEXT, self.font_bold)
+            row("Action forecast:", DIM)
             for aname, aunc in sorted(action_uncertainties.items()):
-                bar(aname.replace("_", " ")[:18], aunc,
-                    _lerp3_col(NEURAL_COL, WARN_COL, BAD_COL,
+                bar(f"  {aname[:8]:<8}", aunc,
+                    _lerp3_col((60, 200, 80), WARN_COL, BAD_COL,
                                min(1.0, aunc * 8)))
             sep()
 
         # Controls
         if self.show_branches:
-            row("Tab returns to controls", DIM)
+            row("Tab: back", DIM)
         else:
-            row("Controls", TEXT, self.font_bold)
-            row("WASD/arrows move   G grab", DIM, gap=3)
-            row("F drop   C cut   Z undo", DIM, gap=3)
-            row("Tab futures   Q/Esc quit", DIM, gap=3)
+            row("WASD move", DIM, gap=2)
+            row("G grab  F drop  C cut", DIM, gap=2)
+            row("Z undo  Tab futures", DIM, gap=2)
 
-    def _pill(self, x: int, y: int, text: str, color: tuple[int, int, int]) -> None:
-        label = self.font_sm.render(text, True, color)
+    def _pill(self, x: int, y: int, text: str, color: tuple[int, int, int], filled: bool = False) -> None:
+        label_col = (255, 255, 255) if filled else color
+        label = self._text(text, label_col, self.font_sm)
         rect = pygame.Rect(x, y, label.get_width() + 14, label.get_height() + 8)
-        fill = _mix(color, (255, 255, 255), 0.88)
+        fill = color if filled else (255, 255, 255)
         pygame.draw.rect(self.screen, fill, rect, border_radius=5)
-        pygame.draw.rect(self.screen, _mix(color, (255, 255, 255), 0.45), rect, 1, border_radius=5)
+        pygame.draw.rect(self.screen, color if filled else FAINT, rect, 1, border_radius=5)
         self.screen.blit(label, (x + 7, y + 4))
+
+    def _text(self, text: str, color: tuple[int, int, int], font: pygame.font.Font) -> pygame.Surface:
+        key = (text, color, id(font))
+        surf = self._text_cache.get(key)
+        if surf is None:
+            if len(self._text_cache) > 512:
+                self._text_cache.clear()
+            surf = font.render(text, True, color)
+            self._text_cache[key] = surf
+        return surf
+
+    def _thumb(self, img: Image.Image, size: tuple[int, int]) -> pygame.Surface:
+        key = (id(img), size[0], size[1])
+        surf = self._thumb_cache.get(key)
+        if surf is None:
+            if len(self._thumb_cache) > 64:
+                self._thumb_cache.clear()
+            surf = _pil_to_surf(img, size, resample=Image.NEAREST)
+            self._thumb_cache[key] = surf
+        return surf
 
 
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
 
-def _pil_to_surf(img: Image.Image, size: tuple[int, int]) -> pygame.Surface:
-    img = img.resize(size, Image.BILINEAR)
+def _pil_to_surf(
+    img: Image.Image,
+    size: tuple[int, int],
+    resample: int = Image.BILINEAR,
+) -> pygame.Surface:
+    if img.size != size:
+        img = img.resize(size, resample)
     return pygame.image.fromstring(img.tobytes(), img.size, "RGB")
 
 

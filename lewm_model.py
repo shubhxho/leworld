@@ -280,15 +280,25 @@ class VideoDecoder(nn.Module):
             nn.Conv2d(24, 3, 3, 1, 1),
             nn.Sigmoid(),
         )
+        self.aux_16 = nn.Sequential(nn.Conv2d(128, 3, 1), nn.Sigmoid())
+        self.aux_32 = nn.Sequential(nn.Conv2d(64, 3, 1), nn.Sigmoid())
 
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
+    def forward(self, z: torch.Tensor, return_pyramid: bool = False):
         """[B, z_dim] -> [B, 3, 64, 64]"""
         x = self.fc(z).view(-1, 256, 4, 4)
+        pyramid = {}
         for block in self.blocks:
             x = block(x, z)
+            if return_pyramid and x.shape[-1] == 16:
+                pyramid["16"] = self.aux_16(x)
+            elif return_pyramid and x.shape[-1] == 32:
+                pyramid["32"] = self.aux_32(x)
         frame = self.to_rgb(x)
         if frame.shape[-2:] != (self.out_h, self.out_w):
             frame = F.interpolate(frame, size=(self.out_h, self.out_w), mode="bilinear", align_corners=False)
+        if return_pyramid:
+            pyramid["64"] = frame
+            return pyramid
         return frame
 
     @torch.no_grad()

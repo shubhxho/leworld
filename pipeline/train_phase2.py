@@ -336,7 +336,7 @@ def train_decoder(
         for i in range(0, N, BATCH_SIZE):
             b = idx[i:i+BATCH_SIZE]
             if len(b) < 2: continue
-            pred = model.decoder(z_all[b].to(device))
+            pred = model.decoder(z_all[b].to(device), return_pyramid=True)
             target = frames_64[b].to(device)
             loss = decoder_reconstruction_loss(pred, target)
             opt.zero_grad(); loss.backward()
@@ -350,11 +350,23 @@ def train_decoder(
     print("Decoder done.")
 
 
-def decoder_reconstruction_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    mse = F.mse_loss(pred, target)
-    l1 = F.l1_loss(pred, target)
-    edge = F.l1_loss(_image_edges(pred), _image_edges(target))
-    return mse + 0.25 * l1 + 0.12 * edge
+def decoder_reconstruction_loss(pred, target: torch.Tensor) -> torch.Tensor:
+    pred_64 = pred["64"] if isinstance(pred, dict) else pred
+    mse = F.mse_loss(pred_64, target)
+    l1 = F.l1_loss(pred_64, target)
+    edge = F.l1_loss(_image_edges(pred_64), _image_edges(target))
+    scale_loss = target.new_tensor(0.0)
+    if isinstance(pred, dict):
+        for key, weight in (("16", 0.08), ("32", 0.12)):
+            if key in pred:
+                small_target = F.interpolate(
+                    target,
+                    size=pred[key].shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                scale_loss = scale_loss + weight * F.l1_loss(pred[key], small_target)
+    return mse + 0.25 * l1 + 0.12 * edge + scale_loss
 
 
 def _image_edges(x: torch.Tensor) -> torch.Tensor:

@@ -108,6 +108,9 @@ class NeuralDecoder:
     def decode(self, z: torch.Tensor) -> Image.Image:
         if not self._trained:
             return self._fallback.decode(z)
+        return self.decode_raw(z)
+
+    def decode_raw(self, z: torch.Tensor) -> Image.Image:
         frame = self.vdec.decode_to_pil(z.to(self.device))
         return _polish_frame(frame.resize(self.output_size, Image.BICUBIC))
 
@@ -186,8 +189,8 @@ class LegacyVideoDecoder(torch.nn.Module):
 
 class AdaptiveDecoder:
     """
-    Switches between NeuralDecoder and SmoothNNDecoder per-frame based on
-    confidence (cosine similarity of z to nearest stored frame).
+    Blends NeuralDecoder and SmoothNNDecoder per-frame based on confidence
+    (cosine similarity of z to nearest stored frame).
 
     High confidence (familiar state):  neural decoder (fast, generative)
     Low confidence (novel/OOD state):  smooth-NN (safe retrieval)
@@ -207,17 +210,32 @@ class AdaptiveDecoder:
         self.threshold = threshold
         self._last_mode: str = "smooth"   # "neural" or "smooth"
         self._mode_counts: dict[str, int] = {"neural": 0, "smooth": 0}
+        self._last_alpha: float = 0.0
 
     def decode(self, z: torch.Tensor) -> Image.Image:
         sim = self.smooth.similarity(z)
-        if self.neural.is_neural and sim >= self.threshold:
-            self._last_mode = "neural"
-            self._mode_counts["neural"] += 1
-            return self.neural.decode(z)
-        else:
+        smooth_img = self.smooth.decode(z)
+        if not self.neural.is_neural:
             self._last_mode = "smooth"
             self._mode_counts["smooth"] += 1
-            return self.smooth.decode(z)
+            self._last_alpha = 0.0
+            return smooth_img
+
+        alpha = _smoothstep((sim - (self.threshold - 0.18)) / 0.28)
+        self._last_alpha = alpha
+        if alpha <= 0.02:
+            self._last_mode = "smooth"
+            self._mode_counts["smooth"] += 1
+            return smooth_img
+        neural_img = self.neural.decode_raw(z)
+        if alpha >= 0.98:
+            self._last_mode = "neural"
+            self._mode_counts["neural"] += 1
+            return neural_img
+
+        self._last_mode = "hybrid"
+        self._mode_counts["neural"] += 1
+        return Image.blend(smooth_img, neural_img, alpha)
 
     def similarity(self, z: torch.Tensor) -> float:
         return self.smooth.similarity(z)
@@ -225,6 +243,10 @@ class AdaptiveDecoder:
     @property
     def last_mode(self) -> str:
         return self._last_mode
+
+    @property
+    def last_alpha(self) -> float:
+        return self._last_alpha
 
     @property
     def neural_fraction(self) -> float:
@@ -240,6 +262,11 @@ def _softmax(x: np.ndarray) -> np.ndarray:
     x = x - x.max()
     e = np.exp(x)
     return e / e.sum()
+
+
+def _smoothstep(x: float) -> float:
+    x = max(0.0, min(1.0, x))
+    return x * x * (3.0 - 2.0 * x)
 
 
 def _polish_frame(frame: Image.Image) -> Image.Image:

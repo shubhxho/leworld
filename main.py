@@ -25,6 +25,7 @@ import os; os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import argparse
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pygame
@@ -45,6 +46,8 @@ TRAJ_DIR    = Path("data/trajs")
 BRANCH_ACTIONS = ["move_left", "move_right", "grab", "cut", "drop"]
 # Actions shown in per-action uncertainty bars
 FORECAST_ACTIONS = BRANCH_ACTIONS
+BRANCH_INTERVAL_SECONDS = 0.20
+RENDER_EMA = 0.18
 
 
 # ──────────────────────────────────────────────
@@ -224,6 +227,87 @@ def _compute_action_uncertainties(model, z, world) -> dict[str, float]:
     return result
 
 
+def _world_fingerprint(world: WorldState) -> tuple:
+    objects = tuple(
+        (
+            name,
+            round(obj.pos[0], 3),
+            round(obj.pos[1], 3),
+            obj.held,
+            obj.cut,
+            obj.on_surface,
+        )
+        for name, obj in sorted(world.objects.items())
+    )
+    return (
+        world.step,
+        world.last_action,
+        round(world.agent_pos[0], 3),
+        round(world.agent_pos[1], 3),
+        world.held_object,
+        objects,
+    )
+
+
+def _latent_fingerprint(z: torch.Tensor) -> tuple[float, ...]:
+    z_cpu = z.detach().float().cpu()
+    if z_cpu.numel() > 16:
+        z_cpu = z_cpu[:: max(1, z_cpu.numel() // 16)][:16]
+    return tuple(round(float(v), 3) for v in z_cpu)
+
+
+def _calibrate_uncertainty(
+    base_uncertainty: float,
+    decoder,
+    z: torch.Tensor,
+    action_uncertainties: dict[str, float],
+) -> float:
+    sim_unc = 0.0
+    if decoder is not None and hasattr(decoder, "similarity"):
+        try:
+            sim_unc = max(0.0, 1.0 - float(decoder.similarity(z)))
+        except Exception:
+            sim_unc = 0.0
+    branch_unc = 0.0
+    if action_uncertainties:
+        vals = torch.tensor(list(action_uncertainties.values()), dtype=torch.float32)
+        branch_unc = float(vals.std(unbiased=False))
+    return max(0.0, min(1.0, 0.45 * base_uncertainty + 0.35 * sim_unc + 0.20 * branch_unc))
+
+
+@dataclass
+class DemoRuntime:
+    render_z: torch.Tensor | None = None
+    branch_key: tuple | None = None
+    branch_at: float = 0.0
+    branch_frames: dict | None = None
+    action_uncertainties: dict[str, float] = field(default_factory=dict)
+
+    def smooth_render_z(self, z: torch.Tensor) -> torch.Tensor:
+        if self.render_z is None or self.render_z.shape != z.shape:
+            self.render_z = z.detach().clone()
+        else:
+            self.render_z = torch.nn.functional.normalize(
+                (1.0 - RENDER_EMA) * self.render_z + RENDER_EMA * z.detach(),
+                dim=0,
+            )
+        return self.render_z
+
+    def maybe_update_branches(self, model, z, world, render_fn, now: float, phase: int) -> None:
+        if model is None:
+            return
+        key = (_world_fingerprint(world), _latent_fingerprint(z))
+        if key == self.branch_key and now - self.branch_at < BRANCH_INTERVAL_SECONDS:
+            return
+        if now - self.branch_at < BRANCH_INTERVAL_SECONDS:
+            return
+        self.branch_key = key
+        self.branch_at = now
+        self.branch_frames = _compute_branches(model, z, world, render_fn)
+        if phase == 3:
+            self.action_uncertainties = _compute_action_uncertainties(model, z, world)
+
+
 # ──────────────────────────────────────────────
 # Main loop
 # ──────────────────────────────────────────────
@@ -252,14 +336,8 @@ def main() -> None:
     current_action = "wait"
     uncertainty  = 0.0
     frame_times: list[float] = []
-
-    branch_frames: dict | None  = None
-    action_uncs:   dict         = {}
     decoder_mode                = "smooth"
-
-    # Compute branch previews every N frames (expensive)
-    BRANCH_INTERVAL = 6      # frames between branch recompute
-    _branch_counter = 0
+    runtime = DemoRuntime()
 
     pygame.display.set_caption(
         f"LeWorldModel — Phase {args.phase}"
@@ -304,23 +382,26 @@ def main() -> None:
         if abs(norm - 1.0) > 0.15:
             world.z = torch.nn.functional.normalize(world.z, dim=0)
 
-        # ── Render ────────────────────────────────────────────────────
-        frame = render_fn(world.z)
-
         # Decoder mode (from AdaptiveDecoder or always "smooth")
         decoder = getattr(render_fn, "decoder", None)
+        uncertainty = _calibrate_uncertainty(
+            uncertainty,
+            decoder,
+            world.z,
+            runtime.action_uncertainties,
+        )
+
+        # ── Render ────────────────────────────────────────────────────
+        render_z = runtime.smooth_render_z(world.z)
+        frame = render_fn(render_z)
+
         if decoder is not None and hasattr(decoder, "last_mode"):
             decoder_mode = decoder.last_mode
         elif decoder is not None and hasattr(decoder, "is_neural"):
             decoder_mode = "neural" if decoder.is_neural else "smooth"
 
-        # Branch preview (background compute every N frames)
-        _branch_counter += 1
-        if renderer.show_branches and model and _branch_counter >= BRANCH_INTERVAL:
-            _branch_counter = 0
-            branch_frames = _compute_branches(model, world.z, world, render_fn)
-            if args.phase == 3:
-                action_uncs = _compute_action_uncertainties(model, world.z, world)
+        if renderer.show_branches:
+            runtime.maybe_update_branches(model, world.z, world, render_fn, t0, args.phase)
 
         dt = time.perf_counter() - t0
         frame_times.append(dt)
@@ -332,8 +413,8 @@ def main() -> None:
             uncertainty=uncertainty,
             fps=fps,
             decoder_mode=decoder_mode,
-            branch_frames=branch_frames if renderer.show_branches else None,
-            action_uncertainties=action_uncs if renderer.show_branches else None,
+            branch_frames=runtime.branch_frames if renderer.show_branches else None,
+            action_uncertainties=runtime.action_uncertainties if renderer.show_branches else None,
         )
         clock.tick(TARGET_FPS)
 
