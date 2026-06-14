@@ -280,6 +280,8 @@ class DemoRuntime:
     render_z: torch.Tensor | None = None
     branch_key: tuple | None = None
     branch_at: float = 0.0
+    forecast_key: tuple | None = None
+    forecast_at: float = 0.0
     branch_frames: dict | None = None
     action_uncertainties: dict[str, float] = field(default_factory=dict)
 
@@ -306,6 +308,18 @@ class DemoRuntime:
         self.branch_frames = _compute_branches(model, z, world, render_fn)
         if phase == 3:
             self.action_uncertainties = _compute_action_uncertainties(model, z, world)
+
+    def maybe_update_forecasts(self, model, z, world, now: float, phase: int) -> None:
+        if model is None or phase != 3:
+            return
+        key = (_world_fingerprint(world), _latent_fingerprint(z))
+        if key == self.forecast_key and now - self.forecast_at < BRANCH_INTERVAL_SECONDS:
+            return
+        if now - self.forecast_at < BRANCH_INTERVAL_SECONDS:
+            return
+        self.forecast_key = key
+        self.forecast_at = now
+        self.action_uncertainties = _compute_action_uncertainties(model, z, world)
 
 
 # ──────────────────────────────────────────────
@@ -384,6 +398,7 @@ def main() -> None:
 
         # Decoder mode (from AdaptiveDecoder or always "smooth")
         decoder = getattr(render_fn, "decoder", None)
+        runtime.maybe_update_forecasts(model, world.z, world, t0, args.phase)
         uncertainty = _calibrate_uncertainty(
             uncertainty,
             decoder,
@@ -414,7 +429,7 @@ def main() -> None:
             fps=fps,
             decoder_mode=decoder_mode,
             branch_frames=runtime.branch_frames if renderer.show_branches else None,
-            action_uncertainties=runtime.action_uncertainties if renderer.show_branches else None,
+            action_uncertainties=runtime.action_uncertainties,
         )
         clock.tick(TARGET_FPS)
 
